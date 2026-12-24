@@ -4,21 +4,44 @@ require "sync"
 #
 # Uses 64 KiB fragment compression with pooled `UInt16` hash tables, 64-bit
 # word match extension, and zero-allocation `compress_into` / `decompress_into`
-# entry points.
+# entry points (both `Bytes` and raw `Pointer(UInt8)` overloads).
+#
+# ```
+# require "snappy"
+#
+# data = ("hello snappy! " * 100).to_slice
+# compressed = Snappy.compress(data)
+# restored = Snappy.decompress(compressed)
+# restored == data # => true
+# ```
 module Snappy
+  # Shard version string.
   VERSION = "0.1.0"
 
   # Raised when Snappy decompression encounters malformed, truncated, or
-  # out-of-bounds input, or when a caller-supplied destination buffer is too small.
+  # out-of-bounds input, or when a caller-supplied destination buffer or hash
+  # table is too small.
   class Error < Exception
   end
 
-  HASH_BITS          = 14
-  HASH_SIZE          = 1 << HASH_BITS
-  MAX_BLOCK_SIZE     = 65_536
-  INPUT_MARGIN_BYTES =     15
-  MAX_COPY_OFFSET    = 65_535
-  MAX_POOLED_TABLES  =     32
+  # :nodoc:
+  HASH_BITS = 14
+
+  # Required minimum length of a caller-supplied `Slice(UInt16)` hash table
+  # passed to `compress_into`.
+  HASH_SIZE = 1 << HASH_BITS
+
+  # :nodoc:
+  MAX_BLOCK_SIZE = 65_536
+
+  # :nodoc:
+  INPUT_MARGIN_BYTES = 15
+
+  # :nodoc:
+  MAX_COPY_OFFSET = 65_535
+
+  # :nodoc:
+  MAX_POOLED_TABLES = 32
 
   @@ht_mutex = Sync::Mutex.new
   @@ht_pool = [] of Slice(UInt16)
@@ -26,6 +49,13 @@ module Snappy
   extend self
 
   # Returns the worst-case compressed byte length for an input of `source_len` bytes.
+  #
+  # Raises `ArgumentError` if `source_len` is negative.
+  #
+  # ```
+  # bound = Snappy.max_compressed_length(1024)
+  # buf = Bytes.new(bound)
+  # ```
   @[AlwaysInline]
   def max_compressed_length(source_len : Int32) : Int32
     raise ArgumentError.new("source_len must be non-negative, got #{source_len}") if source_len < 0
@@ -33,6 +63,14 @@ module Snappy
   end
 
   # Reads the uncompressed byte length from a Snappy block header without decompressing.
+  #
+  # Returns `0` for an empty `input`. Raises `Snappy::Error` if the varint header
+  # is truncated or overflows `Int32::MAX`.
+  #
+  # ```
+  # compressed = Snappy.compress("hello world".to_slice)
+  # Snappy.uncompressed_length(compressed) # => 11
+  # ```
   @[AlwaysInline]
   def uncompressed_length(input : Bytes) : Int32
     return 0 if input.empty?
@@ -41,7 +79,15 @@ module Snappy
   end
 
   # Reads the uncompressed byte length from a raw Snappy buffer pointer.
-  # Returns `{uncompressed_len, varint_bytes}`.
+  #
+  # Returns `{uncompressed_len, varint_bytes}`. Raises `Snappy::Error` if `len`
+  # is negative or if the varint header is invalid or overflows `Int32::MAX`.
+  #
+  # ```
+  # compressed = Snappy.compress("hello world".to_slice)
+  # ulen, header_len = Snappy.uncompressed_length(compressed.to_unsafe, compressed.size)
+  # ulen # => 11
+  # ```
   @[AlwaysInline]
   def uncompressed_length(ptr : Pointer(UInt8), len : Int32) : {Int32, Int32}
     raise Error.new("Negative Snappy input length: #{len}") if len < 0
@@ -54,6 +100,14 @@ module Snappy
   end
 
   # Compresses `input` into a newly allocated `Bytes` slice.
+  #
+  # NOTE: Allocates a buffer of `max_compressed_length(input.size)` bytes and
+  # returns the zero-copy subslice `dst[0, written]`. Call `.dup` if you retain
+  # the result long-term and want to release trailing capacity.
+  #
+  # ```
+  # compressed = Snappy.compress("hello snappy!".to_slice)
+  # ```
   def compress(input : Bytes) : Bytes
     dst = Bytes.new(max_compressed_length(input.size))
     written = compress_into(input, dst)
@@ -61,8 +115,21 @@ module Snappy
   end
 
   # Compresses `input` directly into `output` without allocating a result buffer.
+  #
   # `output.size` must be at least `max_compressed_length(input.size)`.
-  # Returns the number of compressed bytes written.
+  # Optionally pass a caller-owned `hash_table` (`Slice(UInt16)` of size >=
+  # `HASH_SIZE`) to avoid internal hash-table pool lookup overhead in tight loops.
+  #
+  # Returns the number of compressed bytes written. Raises `Snappy::Error` if
+  # `output` or `hash_table` is too small.
+  #
+  # ```
+  # data = ("snappy " * 64).to_slice
+  # dst = Bytes.new(Snappy.max_compressed_length(data.size))
+  # ht = Slice(UInt16).new(Snappy::HASH_SIZE, 0_u16)
+  # written = Snappy.compress_into(data, dst, ht)
+  # compressed = dst[0, written]
+  # ```
   def compress_into(
     input : Bytes,
     output : Bytes,
@@ -75,8 +142,19 @@ module Snappy
     compress_into_ptr(input, output.to_unsafe, hash_table)
   end
 
-  # Compresses `input` directly into `dst_ptr` (which must have capacity >= `max_compressed_length(input.size)`).
-  # Optional `hash_table` (`Slice(UInt16)` of size >= `HASH_SIZE`) avoids pool lookup overhead.
+  # Compresses `input` directly into `dst_ptr` without allocating a result buffer.
+  #
+  # The caller must ensure `dst_ptr` points to at least
+  # `max_compressed_length(input.size)` writable bytes. Optional `hash_table`
+  # (`Slice(UInt16)` of size >= `HASH_SIZE`) avoids pool lookup overhead.
+  #
+  # Returns the number of compressed bytes written.
+  #
+  # ```
+  # data = ("snappy " * 64).to_slice
+  # dst = Bytes.new(Snappy.max_compressed_length(data.size))
+  # written = Snappy.compress_into(data, dst.to_unsafe)
+  # ```
   def compress_into(
     input : Bytes,
     dst_ptr : Pointer(UInt8),
@@ -86,6 +164,14 @@ module Snappy
   end
 
   # Decompresses a Snappy-compressed block into a newly allocated `Bytes` slice.
+  #
+  # Raises `Snappy::Error` if `input` is malformed, truncated, or has trailing
+  # or mismatched output bytes.
+  #
+  # ```
+  # compressed = Snappy.compress("hello snappy!".to_slice)
+  # String.new(Snappy.decompress(compressed)) # => "hello snappy!"
+  # ```
   def decompress(input : Bytes) : Bytes
     return Bytes.empty if input.empty?
     s = input.to_unsafe
@@ -106,13 +192,30 @@ module Snappy
   end
 
   # Decompresses a Snappy-compressed block directly into `output` without allocating.
-  # Returns the exact number of uncompressed bytes written.
+  #
+  # Returns the exact number of uncompressed bytes written. Raises `Snappy::Error`
+  # if `output` is smaller than the block's uncompressed length or if `input` is corrupt.
+  #
+  # ```
+  # compressed = Snappy.compress("hello snappy!".to_slice)
+  # out_buf = Bytes.new(Snappy.uncompressed_length(compressed))
+  # written = Snappy.decompress_into(compressed, out_buf)
+  # String.new(out_buf[0, written]) # => "hello snappy!"
+  # ```
   def decompress_into(input : Bytes, output : Bytes) : Int32
     decompress_into(input, output.to_unsafe, output.size)
   end
 
   # Decompresses a Snappy-compressed block directly into `dst_ptr` (capacity `dst_cap`).
-  # Returns the exact number of uncompressed bytes written.
+  #
+  # Returns the exact number of uncompressed bytes written. Raises `Snappy::Error`
+  # if `dst_cap` is negative, smaller than the uncompressed length, or if `input` is corrupt.
+  #
+  # ```
+  # compressed = Snappy.compress("hello snappy!".to_slice)
+  # out_buf = Bytes.new(Snappy.uncompressed_length(compressed))
+  # written = Snappy.decompress_into(compressed, out_buf.to_unsafe, out_buf.size)
+  # ```
   def decompress_into(input : Bytes, dst_ptr : Pointer(UInt8), dst_cap : Int32) : Int32
     raise Error.new("Negative destination capacity: #{dst_cap}") if dst_cap < 0
     return 0 if input.empty?
