@@ -1,6 +1,5 @@
 name: snappy
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -8,6 +7,10 @@ description: |
   Pure-Crystal, zero-dependency implementation of Google's Snappy block
   compression and decompression algorithm with 64 KiB fragment UInt16 hash
   tables and zero-allocation buffer APIs.
+
+homepage: https://github.com/compress-cr/snappy
+repository: https://github.com/compress-cr/snappy
+documentation: https://compress-cr.github.io/snappy
 
 crystal: '>= 1.22.0'
 license: MIT

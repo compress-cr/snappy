@@ -16,7 +16,7 @@ require "sync"
 # ```
 module Snappy
   # Shard version string.
-  VERSION = "0.1.0"
+  VERSION = "1.0.0"
 
   # Raised when Snappy decompression encounters malformed, truncated, or
   # out-of-bounds input, or when a caller-supplied destination buffer or hash
