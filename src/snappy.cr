@@ -16,7 +16,7 @@ require "sync"
 # ```
 module Snappy
   # Shard version string.
-  VERSION = "1.0.0"
+  VERSION = "1.0.1"
 
   # Raised when Snappy decompression encounters malformed, truncated, or
   # out-of-bounds input, or when a caller-supplied destination buffer or hash
@@ -378,6 +378,15 @@ module Snappy
     d
   end
 
+  # Input bytes that must remain for `decompress_body`'s fast loop: a tag and one
+  # whole 64-byte block, which covers any literal it handles, and the longest
+  # copy element that may follow.
+  private FAST_INPUT_SLACK = 68
+
+  # Output bytes that must remain for the fast loop: the longest literal and the
+  # longest copy it handles in one go, each written in whole blocks.
+  private FAST_OUTPUT_SLACK = 128
+
   private def decompress_body(
     s : Pointer(UInt8),
     s_end : Pointer(UInt8),
@@ -386,8 +395,49 @@ module Snappy
   ) : Nil
     d = d_base
     d_end = d_base + ulen
+    # Fast loop bounds; equal to the start (loop never entered) for small blocks.
+    s_fast = (s_end - s) >= FAST_INPUT_SLACK ? s_end - (FAST_INPUT_SLACK - 1) : s
+    d_fast = ulen >= FAST_OUTPUT_SLACK ? d_end - (FAST_OUTPUT_SLACK - 1) : d
 
     while s < s_end
+      # Fast loop: with this much slack left on both sides, literals of up to 60
+      # bytes and copies with 1- or 2-byte offsets need no further length checks.
+      # Everything else breaks out to the fully checked code below.
+      while s < s_fast && d < d_fast
+        tag = s.value
+        if (tag & 0x03_u8) == 0_u8
+          len = (tag >> 2).to_i32 &+ 1
+          break if len > 60
+          copy_block(d, s + 1)
+          s += len &+ 1
+          d += len
+          # A literal is nearly always followed by a copy, so go straight to it.
+          tag = s.value
+          next if (tag & 0x03_u8) == 0_u8
+        end
+        kind = tag & 0x03_u8
+        break if kind == 3_u8
+        # Which of the two copy forms comes next is hard to predict, so both are
+        # decoded without branching. The 1-byte form holds 3 bits of length, plus
+        # 4, and the top 3 bits of its offset; the 2-byte form 6 bits, plus 1.
+        next_bytes = load_u16_le(s + 1).to_i32
+        short = (kind & 1_u8).to_i32 # 1 for a 1-byte offset
+        len = ((tag >> 2).to_i32 & (63 >> (short &* 3))) &+ 1 &+ (short &* 3)
+        offset = (next_bytes & (0xFFFF >> (short << 3))) | (((tag >> 5).to_i32 &* short) << 8)
+        s += kind &+ 1_u8
+        written = d - d_base
+        if offset == 0 || offset > written
+          raise Error.new("Invalid Snappy copy offset #{offset} at pos #{written}")
+        end
+        if offset >= 16
+          copy_block(d, d - offset)
+        else
+          expand_short_period(d, offset, len)
+        end
+        d += len
+      end
+      break if s >= s_end
+
       tag = s.value
       s += 1
       tag_type = tag & 0x03_u8
@@ -492,6 +542,80 @@ module Snappy
       end
     end
     d + copy_len
+  end
+
+  @[AlwaysInline]
+  private def load_u16_le(p : Pointer(UInt8)) : UInt16
+    {% if flag?(:big_endian) %}
+      p[0].to_u16 | (p[1].to_u16 << 8)
+    {% else %}
+      val = 0_u16
+      Intrinsics.memcpy(pointerof(val).as(Void*), p.as(Void*), 2_u64, false)
+      val
+    {% end %}
+  end
+
+  # Copies 64 bytes in 16-byte blocks, however many the caller needs, as that is
+  # quicker than branching on a length. `src` may overlap `dst` only if it starts
+  # at least 16 bytes before it.
+  @[AlwaysInline]
+  private def copy_block(dst : Pointer(UInt8), src : Pointer(UInt8)) : Nil
+    Intrinsics.memcpy(dst.as(Void*), src.as(Void*), 16_u64, false)
+    Intrinsics.memcpy((dst + 16).as(Void*), (src + 16).as(Void*), 16_u64, false)
+    Intrinsics.memcpy((dst + 32).as(Void*), (src + 32).as(Void*), 16_u64, false)
+    Intrinsics.memcpy((dst + 48).as(Void*), (src + 48).as(Void*), 16_u64, false)
+  end
+
+  # Repeats the `offset` (1..15) bytes before `dst` for `len` (1..64) bytes,
+  # writing at most 64 bytes.
+  @[AlwaysInline]
+  private def expand_short_period(dst : Pointer(UInt8), offset : Int32, len : Int32) : Nil
+    # Repeated 1-, 2-, 4-, and 8-byte values, as found in columns of numbers.
+    if (offset & (offset &- 1)) == 0
+      word = case offset
+             when 8 then load_u64_le(dst - 8)
+             when 4 then load_u32_le(dst - 4).to_u64 &* 0x0000_0001_0000_0001_u64
+             when 2 then load_u16_le(dst - 2).to_u64 &* 0x0001_0001_0001_0001_u64
+             else        (dst - 1).value.to_u64 &* 0x0101_0101_0101_0101_u64
+             end
+      fill_words(dst, word, 0)
+      fill_words(dst, word, 16)
+      if len > 32
+        fill_words(dst, word, 32)
+        fill_words(dst, word, 48)
+      end
+      return
+    end
+
+    src = dst - offset
+    off = 0
+    if offset < 8
+      while off < 8
+        dst[off] = src[off]
+        off &+= 1
+      end
+      # Any multiple of the period repeats the pattern; use one >= 8 so each
+      # 8-byte load only reads bytes that are already written.
+      period = offset
+      while period < 8
+        period &+= offset
+      end
+      src = dst - period
+    end
+    while off < len
+      Intrinsics.memcpy((dst + off).as(Void*), (src + off).as(Void*), 8_u64, false)
+      off &+= 8
+    end
+  end
+
+  # Writes the little-endian `word` twice at `dst + at`.
+  @[AlwaysInline]
+  private def fill_words(dst : Pointer(UInt8), word : UInt64, at : Int32) : Nil
+    {% if flag?(:big_endian) %}
+      word = word.byte_swap
+    {% end %}
+    Intrinsics.memcpy((dst + at).as(Void*), pointerof(word).as(Void*), 8_u64, false)
+    Intrinsics.memcpy((dst + at + 8).as(Void*), pointerof(word).as(Void*), 8_u64, false)
   end
 
   @[AlwaysInline]

@@ -211,3 +211,114 @@ describe Snappy do
     end
   end
 end
+
+# Straightforward byte-at-a-time decoder used as an oracle for `Snappy.decompress`.
+private def reference_decode(ops : Array({Symbol, Int32, Int32}), literals : Random) : {Bytes, Bytes}
+  body = IO::Memory.new
+  decoded = [] of UInt8
+  ops.each do |kind, len, offset|
+    case kind
+    when :literal
+      data = literals.random_bytes(len)
+      n = len - 1
+      if n < 60
+        body.write_byte((n << 2).to_u8)
+      elsif n < 256
+        body.write_byte((60 << 2).to_u8)
+        body.write_byte(n.to_u8)
+      else
+        body.write_byte((61 << 2).to_u8)
+        body.write_bytes(n.to_u16, IO::ByteFormat::LittleEndian)
+      end
+      body.write(data)
+      decoded.concat(data)
+    when :copy1
+      body.write_byte((1 | ((len - 4) << 2) | ((offset >> 8) << 5)).to_u8)
+      body.write_byte((offset & 0xFF).to_u8)
+      len.times { decoded.push(decoded[decoded.size - offset]) }
+    else
+      body.write_byte((2 | ((len - 1) << 2)).to_u8)
+      body.write_bytes(offset.to_u16, IO::ByteFormat::LittleEndian)
+      len.times { decoded.push(decoded[decoded.size - offset]) }
+    end
+  end
+
+  stream = IO::Memory.new
+  n = decoded.size
+  while n >= 0x80
+    stream.write_byte((n & 0x7F | 0x80).to_u8)
+    n >>= 7
+  end
+  stream.write_byte(n.to_u8)
+  stream.write(body.to_slice)
+  {stream.to_slice, Slice.new(decoded.to_unsafe, decoded.size).dup}
+end
+
+private def random_ops(rng : Random) : Array({Symbol, Int32, Int32})
+  first = rng.rand(1..80)
+  ops = [{:literal, first, 0}]
+  size = first
+  rng.rand(0..40).times do
+    # Favour short offsets, where source and destination overlap.
+    max_offset = rng.next_bool ? Math.min(size, 20) : Math.min(size, 2_000)
+    case rng.rand(3)
+    when 0
+      len = rng.rand(10) == 0 ? rng.rand(1..400) : rng.rand(1..70)
+      ops << {:literal, len, 0}
+    when 1
+      len = rng.rand(4..11)
+      ops << {:copy1, len, rng.rand(1..max_offset)}
+    else
+      len = rng.rand(1..64)
+      ops << {:copy2, len, rng.rand(1..max_offset)}
+    end
+    size += len
+  end
+  ops
+end
+
+describe "Snappy decoder differential tests" do
+  it "expands every copy offset and length combination, at and away from the buffer end" do
+    rng = Random.new(7)
+    (1..40).each do |offset|
+      (1..64).each do |len|
+        [0, 100].each do |tail|
+          ops = [{:literal, 40, 0}, {:copy2, len, offset}]
+          ops << {:literal, tail, 0} if tail > 0
+          stream, expected = reference_decode(ops, rng)
+          Snappy.decompress(stream).should eq(expected)
+        end
+      end
+    end
+  end
+
+  it "matches a reference decoder on random streams without writing past the output" do
+    rng = Random.new(42)
+    3_000.times do
+      stream, expected = reference_decode(random_ops(rng), rng)
+      guarded = Bytes.new(expected.size + 64, 0xA5_u8)
+      Snappy.decompress_into(stream, guarded.to_unsafe, expected.size).should eq(expected.size)
+      guarded[0, expected.size].should eq(expected)
+      guarded[expected.size, 64].all?(0xA5_u8).should be_true
+    end
+  end
+
+  it "never writes out of bounds for truncated or corrupted streams" do
+    rng = Random.new(99)
+    3_000.times do
+      stream, expected = reference_decode(random_ops(rng), rng)
+      bad = stream.dup
+      if rng.next_bool
+        bad = bad[0, rng.rand(1..bad.size)].dup
+      else
+        rng.rand(1..4).times { bad[rng.rand(bad.size)] = rng.rand(256).to_u8 }
+      end
+      guarded = Bytes.new(expected.size + 64, 0xA5_u8)
+      begin
+        Snappy.decompress_into(bad, guarded.to_unsafe, expected.size)
+      rescue Snappy::Error
+      end
+      guarded[expected.size, 64].all?(0xA5_u8).should be_true
+    end
+  end
+end
