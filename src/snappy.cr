@@ -16,7 +16,7 @@ require "sync"
 # ```
 module Snappy
   # Shard version string.
-  VERSION = "1.0.1"
+  VERSION = "1.0.2"
 
   # Raised when Snappy decompression encounters malformed, truncated, or
   # out-of-bounds input, or when a caller-supplied destination buffer or hash
@@ -184,6 +184,10 @@ module Snappy
     if ulen == 0
       raise Error.new("Trailing bytes in empty Snappy block") unless s == s_end
       return Bytes.empty
+    end
+    remaining = (s_end - s).to_i64
+    if ulen.to_i64 > remaining * 64_i64
+      raise Error.new("Snappy uncompressed length #{ulen} exceeds maximum possible for #{remaining} compressed bytes")
     end
 
     dst = Bytes.new(ulen)

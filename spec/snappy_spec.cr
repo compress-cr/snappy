@@ -321,4 +321,12 @@ describe "Snappy decoder differential tests" do
       guarded[expected.size, 64].all?(0xA5_u8).should be_true
     end
   end
+
+  it "rejects declared uncompressed lengths impossible for the input size" do
+    # 5-byte varint declaring 2 GiB - 1 followed by 2 body bytes (7 bytes total)
+    bomb = Bytes[0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8, 0x07_u8, 0x00_u8, 0x41_u8]
+    expect_raises(Snappy::Error, /exceeds maximum possible/) do
+      Snappy.decompress(bomb)
+    end
+  end
 end
